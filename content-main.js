@@ -11,9 +11,10 @@
   const TAG = "[GTM Monitor MAIN]";
   var _scriptStart = performance.now();
   function _ts() { return "[" + Math.round(performance.now() - _scriptStart) + "ms]"; }
-  function log() { console.log.apply(console, [TAG, _ts()].concat(Array.prototype.slice.call(arguments))); }
-  function warn() { console.warn.apply(console, [TAG, _ts()].concat(Array.prototype.slice.call(arguments))); }
-  function err() { console.error.apply(console, [TAG, _ts()].concat(Array.prototype.slice.call(arguments))); }
+  function _loggingEnabled() { return !!window.__gtm_monitor_logging; }
+  function log() { if (!_loggingEnabled()) return; console.log.apply(console, [TAG, _ts()].concat(Array.prototype.slice.call(arguments))); }
+  function warn() { if (!_loggingEnabled()) return; console.warn.apply(console, [TAG, _ts()].concat(Array.prototype.slice.call(arguments))); }
+  function err() { if (!_loggingEnabled()) return; console.error.apply(console, [TAG, _ts()].concat(Array.prototype.slice.call(arguments))); }
 
   // ---- Prevent duplicate initialization -----------------------------
   if (window.__gtm_monitor_main_initialized) {
@@ -169,6 +170,11 @@
     if (e.source !== window) return;
     if (!e.data) return;
 
+    if (e.data.type === "__gtm_monitor_set_logging") {
+      window.__gtm_monitor_logging = !!e.data.enabled;
+      return;
+    }
+
     if (e.data.type === "__gtm_monitor_flush_pending") {
       var pending = window.__gtm_monitor_pending_exports || [];
       log("Flush requested, sending", pending.length, "pending exports");
@@ -310,45 +316,65 @@
       const totalRows = await waitForStableRowCount(8000);
       log("Row count stabilized at", totalRows);
 
-      // 4. Collect all checkboxes to click, then click in batches
-      log("Finding checkboxes to click...");
-      log("Target variable names:", Array.from(nameSet).slice(0, 5), "... (" + nameSet.size + " total)");
-      const toClick = [];
+      // 4. Build a map of DOM variable names for matching
       const rows = document.querySelectorAll("tr[gtm-table-row]");
-      var rowsWithLink = 0;
-      var nameMatches = 0;
-      var checkboxIssues = 0;
-      var sampleDomNames = [];
+      const domNameMap = new Map(); // varName → row
       for (const row of rows) {
         const nameLink = row.querySelector("a.wd-variable-name");
         if (!nameLink) continue;
-        rowsWithLink++;
         const varName = nameLink.textContent.trim();
-        if (sampleDomNames.length < 5) sampleDomNames.push(varName);
-        if (nameSet.has(varName)) {
-          nameMatches++;
-          const checkbox = row.querySelector("gtm-table-row-checkbox i");
-          if (!checkbox) {
-            checkboxIssues++;
-            log("No checkbox <i> found for matched variable:", varName);
-          } else {
-            toClick.push(checkbox);
-          }
+        domNameMap.set(varName, row);
+      }
+      log("DOM variables found:", domNameMap.size, "of", rows.length, "rows");
+
+      // 5. Match target names against DOM and collect checkboxes to click
+      log("Finding checkboxes to click...");
+      const toClick = [];
+      var nameMatches = 0;
+      var checkboxIssues = 0;
+      const notFound = [];
+      for (const name of nameSet) {
+        const row = domNameMap.get(name);
+        if (!row) {
+          notFound.push(name);
+          continue;
+        }
+        nameMatches++;
+        // Log each row's checkbox structure for debugging
+        const cbContainer = row.querySelector("gtm-table-row-checkbox");
+        const cbTag = cbContainer ? cbContainer.tagName : "N/A";
+        const cbHTML = cbContainer ? cbContainer.innerHTML.substring(0, 300) : "NO gtm-table-row-checkbox";
+        const cbI = cbContainer ? cbContainer.querySelector("i") : null;
+        const cbIClass = cbI ? cbI.className : "N/A";
+        log("Checkbox for '" + name + "':", "container:", cbTag, "| <i> class:", cbIClass, "| HTML:", cbHTML);
+
+        // Try multiple selectors for the checkbox element
+        const checkbox = row.querySelector("gtm-table-row-checkbox i")
+          || row.querySelector("gtm-table-row-checkbox")
+          || row.querySelector(".gtm-check-box-icon")
+          || row.querySelector("td:first-child i")
+          || row.querySelector("td:first-child");
+        if (!checkbox) {
+          checkboxIssues++;
+          log("No checkbox element found for matched variable:", name);
+        } else {
+          toClick.push({ el: checkbox, name: name });
         }
       }
-      log("Rows with a.wd-variable-name:", rowsWithLink, "of", rows.length);
-      log("Sample DOM variable names:", sampleDomNames);
+      if (notFound.length > 0) {
+        log("NOT FOUND in DOM (" + notFound.length + "):", notFound);
+      }
       log("Name matches:", nameMatches, "Checkbox issues:", checkboxIssues);
       log("Found", toClick.length, "checkboxes to click");
 
-      // Click in batches of 10 with a small yield between batches
+      // 6. Click in batches of 10 with a small yield between batches
       const BATCH = 10;
       for (let i = 0; i < toClick.length; i += BATCH) {
         for (let j = i; j < Math.min(i + BATCH, toClick.length); j++) {
-          toClick[j].click();
+          toClick[j].el.click();
         }
         if (i + BATCH < toClick.length) {
-          await new Promise(function (r) { setTimeout(r, 0); });
+          await new Promise(function (r) { setTimeout(r, 50); });
         }
       }
       log("DONE — Selected", toClick.length, "of", names.length, "unused variables");
@@ -357,15 +383,43 @@
     }
   }
 
-  function setPaginationToAll() {
-    return new Promise(function (resolve) {
-      const select = document.querySelector("gtm-pagination select");
-      if (!select) { warn("Pagination select not found"); resolve(); return; }
+  async function setPaginationToAll() {
+    // Wait for at least one pagination <select> to appear in the DOM
+    try {
+      await waitForElement("gtm-pagination select, .gtm-pagination__select select", 10000);
+    } catch (e) {
+      warn("Pagination select not found within timeout");
+      return;
+    }
 
-      if (select.value === "string:ALL") { log("Pagination already ALL"); resolve(); return; }
+    // GTM has multiple pagination selects (user-defined vars, built-in vars, etc.)
+    // We must set ALL of them to "ALL"
+    var selects = document.querySelectorAll("gtm-pagination select, .gtm-pagination__select select");
+    log("Found", selects.length, "pagination select(s) on page");
 
-      log("Setting pagination to ALL (current:", select.value, ")");
+    var rowsBefore = document.querySelectorAll("tr[gtm-table-row]").length;
+    var anyChanged = false;
 
+    for (var si = 0; si < selects.length; si++) {
+      var select = selects[si];
+      var allOption = select.querySelector('option[label="ALL"]')
+        || select.querySelector('option[value="string:ALL"]');
+      if (!allOption) {
+        log("Pagination select", si, "has no ALL option, skipping");
+        continue;
+      }
+      var allValue = allOption.value;
+      var allIndex = allOption.index;
+
+      if (select.value === allValue) {
+        log("Pagination select", si, "already ALL");
+        continue;
+      }
+
+      log("Pagination select", si, ": current value='" + select.value + "', target='" + allValue + "', optionIndex=" + allIndex);
+      anyChanged = true;
+
+      // Approach 1: AngularJS scope.$apply
       if (typeof angular !== "undefined") {
         try {
           var scope = angular.element(select).scope();
@@ -374,20 +428,56 @@
               scope.ctrl.itemsPerPage = "ALL";
               scope.ctrl.onPageSizeSelect();
             });
-            log("Pagination set via AngularJS scope");
-            setTimeout(resolve, 500);
-            return;
+            log("Pagination select", si, ": scope.$apply done, select.value now='" + select.value + "'");
           }
         } catch (e) {
-          warn("AngularJS scope approach failed, using DOM fallback:", e);
+          warn("Pagination select", si, ": scope.$apply failed:", e.message);
         }
       }
 
-      select.value = "string:ALL";
-      select.dispatchEvent(new Event("change", { bubbles: true }));
-      log("Pagination set via DOM event");
-      setTimeout(resolve, 500);
-    });
+      // Approach 2: AngularJS ngModel $setViewValue
+      if (select.value !== allValue && typeof angular !== "undefined") {
+        try {
+          var ngModelCtrl = angular.element(select).controller("ngModel");
+          if (ngModelCtrl) {
+            ngModelCtrl.$setViewValue("ALL");
+            ngModelCtrl.$render();
+            log("Pagination select", si, ": ngModel.$setViewValue done, select.value now='" + select.value + "'");
+          }
+        } catch (e) {
+          warn("Pagination select", si, ": ngModel approach failed:", e.message);
+        }
+      }
+
+      // Approach 3: Direct DOM manipulation + change event
+      if (select.value !== allValue) {
+        select.selectedIndex = allIndex;
+        select.value = allValue;
+        allOption.selected = true;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+        log("Pagination select", si, ": DOM selectedIndex + change event, select.value now='" + select.value + "'");
+      }
+
+      // Approach 4: jQuery-style trigger if Angular's jqLite is available
+      if (select.value !== allValue && typeof angular !== "undefined") {
+        try {
+          angular.element(select).val(allValue).triggerHandler("change");
+          log("Pagination select", si, ": angular.element triggerHandler, select.value now='" + select.value + "'");
+        } catch (e) {
+          warn("Pagination select", si, ": triggerHandler failed:", e.message);
+        }
+      }
+
+      log("Pagination select", si, ": final value='" + select.value + "'");
+    }
+
+    if (anyChanged) {
+      // Wait for Angular to re-render all rows
+      log("Waiting for rows to re-render after pagination change...");
+      await new Promise(function (r) { setTimeout(r, 2000); });
+      var rowsAfter = document.querySelectorAll("tr[gtm-table-row]").length;
+      log("Rows after pagination change:", rowsBefore, "→", rowsAfter);
+    }
   }
 
   function waitForElement(selector, timeout) {
